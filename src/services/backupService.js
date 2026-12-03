@@ -2,7 +2,7 @@
 // Automated 24-Hour Backup & Disaster Recovery Manager
 // Configured Target Recipient: bondtexlk@gmail.com
 
-import { REALTIME_DB_URL } from '../firebase.js';
+import { GOOGLE_SCRIPT_URL, googleSheets } from './googleSheets.js';
 import { dbStore } from './dbStore.js';
 
 export const BACKUP_TARGET_EMAIL = 'bondtexlk@gmail.com';
@@ -10,10 +10,10 @@ export const LAST_BACKUP_STORAGE_KEY = 'bondtex_last_database_backup_ts';
 
 /**
  * Gathers complete database state for JSON backup export
- * Uses robust multi-tiered state recovery:
+ * Uses multi-tiered state recovery:
  * 1. dbStore.getState() / dbStore properties
  * 2. LocalStorage permanent vault / primary storage
- * 3. Firebase Realtime Database cloud state
+ * 3. Google Sheets Live Database via Apps Script
  */
 export async function generateFullDatabaseBackup() {
   let localState = {};
@@ -57,30 +57,27 @@ export async function generateFullDatabaseBackup() {
 
   let cloudState = null;
   try {
-    const res = await fetch(`${REALTIME_DB_URL}/state.json`);
-    if (res.ok) {
-      cloudState = await res.json();
-    }
+    cloudState = await googleSheets.pullAllTabs();
   } catch (err) {
-    console.warn('Realtime cloud read for backup skipped:', err?.message);
+    console.warn('Google Sheet read for backup skipped:', err?.message);
   }
 
-  // Use current local state as primary, falling back to cloud if local is absent
-  const activeOrders = Array.isArray(localState?.orders)
+  // Use current local state as primary, falling back to Google Sheet if local is absent
+  const activeOrders = Array.isArray(localState?.orders) && localState.orders.length > 0
     ? localState.orders
-    : (Array.isArray(cloudState?.orders) ? cloudState.orders : []);
+    : (Array.isArray(cloudState?.Orders) ? cloudState.Orders : []);
 
   const deliveries = Array.isArray(localState?.deliveryReceivedLogs)
     ? localState.deliveryReceivedLogs
-    : (Array.isArray(cloudState?.deliveryReceivedLogs) ? cloudState.deliveryReceivedLogs : []);
+    : (Array.isArray(cloudState?.Deliveries) ? cloudState.Deliveries : []);
 
   const machines = Array.isArray(localState?.machines)
     ? localState.machines
-    : (Array.isArray(cloudState?.machines) ? cloudState.machines : []);
+    : (Array.isArray(cloudState?.Machines) ? cloudState.Machines : []);
 
   const hourlyLogs = Array.isArray(localState?.productionLogs)
     ? localState.productionLogs
-    : (Array.isArray(cloudState?.hourlyLogs) ? cloudState.hourlyLogs : []);
+    : (Array.isArray(cloudState?.Hourly_Logs) ? cloudState.Hourly_Logs : []);
 
   const now = new Date();
   const timestampIso = now.toISOString();
@@ -98,7 +95,7 @@ export async function generateFullDatabaseBackup() {
       backupVersion: '2.0',
       timestamp: timestampIso,
       targetEmail: BACKUP_TARGET_EMAIL,
-      databaseUrl: REALTIME_DB_URL,
+      databaseUrl: GOOGLE_SCRIPT_URL,
       stats: {
         totalOrders,
         totalOrderQty,
@@ -146,31 +143,16 @@ export async function downloadDatabaseBackupJson() {
 }
 
 /**
- * Pushes backup to Firebase Realtime Database at /backups/daily/ and /backups/latest
+ * Pushes full backup state to Google Sheets via Apps Script bulkSync
  */
 export async function pushCloudBackupToFirebase() {
   const backup = await generateFullDatabaseBackup();
-  const dateStr = new Date().toISOString().slice(0, 10);
-
   try {
-    // Save to daily backup branch
-    await fetch(`${REALTIME_DB_URL}/backups/daily/${dateStr}.json`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(backup),
-    });
-
-    // Save to latest pointer
-    await fetch(`${REALTIME_DB_URL}/backups/latest.json`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(backup),
-    });
-
-    recordBackupCompleted('CLOUD_RTDB_SYNC', backup.manifest.stats);
+    await dbStore.forceSaveToCloud();
+    recordBackupCompleted('GOOGLE_SHEET_SYNC', backup.manifest.stats);
     return { success: true, backup };
   } catch (err) {
-    console.error('Failed to push cloud backup:', err);
+    console.error('Failed to push cloud backup to Google Sheets:', err);
     return { success: false, error: err.message };
   }
 }

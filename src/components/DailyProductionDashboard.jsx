@@ -148,13 +148,13 @@ export default function DailyProductionDashboard({
     const unsubscribe = api.subscribe(() => {
       loadDailyData();
     });
-    // Fast polling fallback (every 2.5s) with cloud sync pull to guarantee instant real-time sync with mobile phone & delivery updates
+    // 5-second live 2-way poll with Google Sheet Single Source of Truth
     const pollId = setInterval(async () => {
       try {
         await api.syncCloud();
       } catch {}
       await loadDailyData();
-    }, 2500);
+    }, 5000);
 
     return () => {
       if (unsubscribe) unsubscribe();

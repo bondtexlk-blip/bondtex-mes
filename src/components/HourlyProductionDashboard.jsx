@@ -333,13 +333,13 @@ export default function HourlyProductionDashboard({
       }
     } catch {}
 
-    // Lightweight fallback poll (every 2.5 seconds) with cloud sync pull to guarantee real-time cross-device sync with mobile phone
+    // 5-second live 2-way poll with Google Sheet Single Source of Truth
     const pollId = setInterval(async () => {
       try {
         await api.syncCloud();
       } catch {}
       await loadHourlyData(false);
-    }, 2500);
+    }, 5000);
 
     return () => {
       if (unsubscribe) unsubscribe();

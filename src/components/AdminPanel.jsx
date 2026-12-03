@@ -2117,7 +2117,7 @@ export default function AdminPanel({
                       Sync Realtime Cloud Backup
                     </h5>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Commits backup snapshot into Firebase Realtime Database
+                      Commits backup snapshot directly to Google Sheet Single Source of Truth
                     </p>
                   </div>
                   <button
@@ -2176,7 +2176,7 @@ export default function AdminPanel({
                     </span>
                   </div>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Direct manual overwrite: immediately commits all local dashboard state and active workspace pointers to Firebase Realtime Database.
+                    Direct manual overwrite: immediately commits all local dashboard state to the Google Sheet database via bulkSync.
                   </p>
                 </div>
               </div>
@@ -2184,7 +2184,7 @@ export default function AdminPanel({
               {/* Status Pill */}
               <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 self-start md:self-auto">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                <span className="text-xs font-mono text-slate-300">Firebase RTDB: Connected & Ready</span>
+                <span className="text-xs font-mono text-slate-300">Google Sheets DB: Connected &amp; Ready</span>
               </div>
             </div>
           </div>
@@ -2200,7 +2200,7 @@ export default function AdminPanel({
                   <span>Manual Force Save to Database</span>
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                  Whenever you make changes across the dashboard (add, edit, or delete data), clicking this button forcefully pushes the entire current local state/data directly to the Firebase Realtime Database, fully overwriting what is currently in the cloud. This manual save acts as a fail-safe to guarantee that on page refresh, the old data never returns.
+                  Whenever you make changes across the dashboard (add, edit, or delete data), clicking this button forcefully pushes the entire current local state/data directly to the Google Sheet database, fully synchronizing all tabs. This manual save acts as a fail-safe to guarantee that on page refresh, the Google Sheet remains 100% up to date.
                 </p>
               </div>
 
@@ -2215,7 +2215,7 @@ export default function AdminPanel({
                   {forceSaving ? (
                     <>
                       <Loader2 className="w-5 h-5 animate-spin text-white" />
-                      <span>Pushing Local State to Firebase RTDB...</span>
+                      <span>Pushing Local State to Google Sheet...</span>
                     </>
                   ) : (
                     <>
@@ -2295,9 +2295,9 @@ export default function AdminPanel({
               <div className="w-8 h-8 rounded-xl bg-blue-500/15 text-blue-400 flex items-center justify-center font-bold text-xs">
                 2
               </div>
-              <h4 className="text-xs font-bold text-white">Direct Cloud Overwrite</h4>
+              <h4 className="text-xs font-bold text-white">Direct Google Sheet Overwrite</h4>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Overwrites the Firebase Realtime Database cloud endpoints (/state, /activeWorkspace, /inventoryItems) directly via HTTPS PUT.
+                Synchronizes all 5 Google Sheet tabs (Orders, Hourly_Logs, Deliveries, Machines, Inventory) via bulkSync.
               </p>
             </div>
 

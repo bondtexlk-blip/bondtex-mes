@@ -1,5 +1,5 @@
 // Client-side Reactive Production Database Engine for Bondtex MES
-// Provides instant offline/browser storage and real-time synchronization with Firebase Firestore.
+// Google Sheet (via Google Apps Script) is the Single Source of Truth with 2-way live sync & LocalStorage cache.
 import {
   initialCategories,
   rawProductionRows,
@@ -12,7 +12,20 @@ import {
   initialMaterialRequests,
   initialInventoryLogs,
 } from '../data/seedData.js';
-import { firestoreSync, firebaseRealtime, REALTIME_DB_URL, getNoCacheUrl, NO_CACHE_HEADERS } from '../firebase.js';
+import {
+  googleSheets,
+  SHEET_TABS,
+  toSheetOrder,
+  fromSheetOrder,
+  toSheetHourlyLog,
+  fromSheetHourlyLog,
+  toSheetDelivery,
+  fromSheetDelivery,
+  toSheetMachine,
+  fromSheetMachine,
+  toSheetInventory,
+  fromSheetInventory,
+} from './googleSheets.js';
 
 const STORAGE_KEY = 'bondtex_loop_real_v9';
 const VAULT_KEY = 'bondtex_permanent_vault_backup';
@@ -23,8 +36,8 @@ const OLD_STORAGE_KEYS = ['bondtex_loop_real_v9', 'bondtex_loop_real_v8', 'bondt
 
 export const DEFAULT_WORKSPACE = {
   id: 'ws_1795058516781_9m143',
-  buyerName: 'VS',
-  name: 'Order - VS 179655',
+  buyerName: 'VS 179665',
+  name: 'Order - VS 179665',
   notes: 'VS 179,665 pcs live production workspace',
   createdAt: '2026-11-19T03:22:00.000Z',
   status: 'Active',
@@ -133,6 +146,11 @@ class ClientDatabaseStore {
     this.deviceId = 'srv';
     this.initialized = false;
     this.meshChannel = null;
+    this._activeWrites = 0;
+    this._lastPullAt = 0;
+    this._lastSheetDigest = '';
+    this._pendingAppends = new Map();
+    this._pendingDeliveryAppends = new Map();
 
     // Load cached database instantly from LocalStorage on construction (0ms delay)
     this.loadSynchronousLocalCache();
@@ -303,518 +321,323 @@ class ClientDatabaseStore {
     }, 10);
   }
 
-  // Apply real-time cloud state pushed from Firebase Realtime Database
-  applyCloudState(cloudState) {
-    if (!cloudState) return;
-
-    const cloudLogs = Array.isArray(cloudState.productionLogs) ? cloudState.productionLogs : [];
-    const localLogs = Array.isArray(this.productionLogs) ? this.productionLogs : [];
-    const cloudLogsCount = cloudLogs.length;
-    const localLogsCount = localLogs.length;
-    const cloudDeliveryCount = Array.isArray(cloudState.deliveryReceivedLogs) ? cloudState.deliveryReceivedLogs.length : 0;
-    const cloudDeliverySum = Array.isArray(cloudState.deliveryReceivedLogs)
-      ? cloudState.deliveryReceivedLogs.reduce((s, l) => s + (Number(l.qty) || 0), 0)
-      : 0;
-    const localDeliveryCount = Array.isArray(this.deliveryReceivedLogs) ? this.deliveryReceivedLogs.length : 0;
-    const cloudLatestLogId = cloudLogs[0]?.id || '';
-    const localLatestLogId = localLogs[0]?.id || '';
-
-    // Guard against echo loops: only ignore if the incoming state originated from this device AND logs, deliveries, and timestamp match exactly
-    if (cloudState.lastDeviceId && cloudState.lastDeviceId === this.deviceId) {
-      if (
-        cloudLogsCount === localLogsCount &&
-        cloudDeliveryCount === localDeliveryCount &&
-        cloudLatestLogId === localLatestLogId &&
-        cloudState.lastUpdated === this.lastSaved
-      ) {
-        return;
-      }
-    }
-
-    // Guard against re-applying the exact same cloud snapshot repeatedly
-    const snapshotKey = `${cloudState.lastUpdated || ''}_${cloudLogsCount}_${cloudLatestLogId}_${Array.isArray(cloudState.orders) ? cloudState.orders.length : 0}_${cloudDeliveryCount}_${cloudDeliverySum}`;
-    if (snapshotKey === this.lastAppliedSnapshotKey) {
-      return;
-    }
-    this.lastAppliedSnapshotKey = snapshotKey;
-
-    let cloudWsId = cloudState.activeWorkspace?.id || cloudState.activeWorkspaceId;
-    const localWsId = this.activeWorkspace?.id;
-
-    // Discard unscoped legacy payloads that lack any active workspace pointer unless live production data exists
-    if (!cloudWsId && !cloudState.activeWorkspace) {
-      if (cloudState.orders || cloudState.productionLogs) {
-        cloudWsId = localWsId || DEFAULT_WORKSPACE.id;
-        cloudState.activeWorkspace = this.activeWorkspace || { id: cloudWsId };
-      } else {
-        return;
-      }
-    }
-
-    // ANTI-REVERT WORKSPACE CREATION GUARD:
-    // If the local active workspace was created AFTER this cloudState was updated,
-    // this incoming cloudState is obsolete (from a previous workspace) and MUST NOT revert our workspace!
-    if (this.activeWorkspace?.createdAt && cloudState.lastUpdated) {
-      const cloudUpdateTime = new Date(cloudState.lastUpdated).getTime();
-      const localWsCreatedTime = new Date(this.activeWorkspace.createdAt).getTime();
-      if (!isNaN(cloudUpdateTime) && !isNaN(localWsCreatedTime) && cloudWsId !== localWsId) {
-        if (cloudUpdateTime <= localWsCreatedTime) {
-          return;
+  // Persist current in-memory state synchronously to LocalStorage cache
+  persistLocalCache() {
+    if (typeof window === 'undefined') return;
+    try {
+      const payloadStr = JSON.stringify({
+        activeWorkspace: this.activeWorkspace,
+        activeWorkspaceId: this.activeWorkspace?.id,
+        workspaces: this.workspaces || [],
+        categories: this.categories,
+        orders: this.orders,
+        machines: this.machines,
+        workers: this.workers,
+        productionLogs: this.productionLogs,
+        deliveryReceivedLogs: this.deliveryReceivedLogs,
+        outsourceConsignments: this.outsourceConsignments || [],
+        productionPlans: this.productionPlans || [],
+        inventoryItems: this.inventoryItems || [],
+        materialRequests: this.materialRequests || [],
+        inventoryLogs: this.inventoryLogs || [],
+        lastSaved: this.lastSaved,
+      });
+      localStorage.setItem(STORAGE_KEY, payloadStr);
+      localStorage.setItem(VAULT_KEY, payloadStr);
+      localStorage.setItem(WORKSPACES_STORAGE_KEY, JSON.stringify(this.workspaces || []));
+      if (this.activeWorkspace) {
+        localStorage.setItem(ACTIVE_WORKSPACE_KEY, JSON.stringify(this.activeWorkspace));
+        if (this.activeWorkspace.id) {
+          localStorage.setItem(ACTIVE_WORKSPACE_ID_KEY, this.activeWorkspace.id);
         }
       }
+    } catch {
+      // ignore storage quota errors
     }
+  }
 
-    this.lastAppliedCloudTimestamp = cloudState.lastUpdated;
-
-    // 1. GLOBAL WORKSPACE SWITCH DETECTION:
-    // If the cloud state has an activeWorkspaceId different from local, an admin or user
-    // switched or created a workspace on another device (Phone <-> Web). Follow the switch!
-    // PERMANENT LOCK: Never allow silent regression to obsolete ws_baseline_2026
-    if (cloudWsId === 'ws_baseline_2026' && localWsId && localWsId !== 'ws_baseline_2026') {
-      console.warn(`[Sync Guard] Blocked baseline workspace switch to ws_baseline_2026 while active is ${localWsId}.`);
-      return;
-    }
-
-    const isDifferentWorkspace = Boolean(cloudWsId && localWsId && cloudWsId !== localWsId);
-
-    if (isDifferentWorkspace) {
-      console.log(`[Cloud Sync] Global Workspace switch detected: ${localWsId} -> ${cloudWsId} (${cloudState.activeWorkspace?.buyerName || ''})`);
-      this.activeWorkspace = cloudState.activeWorkspace || {
-        id: cloudWsId,
-        buyerName: cloudState.buyerName || 'Active Order',
-        name: cloudState.name || `Order - ${cloudState.buyerName || cloudWsId}`,
-        status: 'Active',
-      };
-      if (Array.isArray(cloudState.workspaces)) {
-        this.workspaces = cloudState.workspaces;
-      }
-      this.orders = Array.isArray(cloudState.orders) ? cloudState.orders : [];
-      this.productionLogs = Array.isArray(cloudState.productionLogs)
-        ? cloudState.productionLogs.filter((l) => !isLogDeleted(l, this.deletedLogIds))
-        : [];
-      this.deliveryReceivedLogs = (Array.isArray(cloudState.deliveryReceivedLogs) ? cloudState.deliveryReceivedLogs : [])
-        .filter((l) => !this.isDeliveryLogDeleted(l));
-      this.outsourceConsignments = Array.isArray(cloudState.outsourceConsignments) ? cloudState.outsourceConsignments : [];
-      this.productionPlans = Array.isArray(cloudState.productionPlans) ? cloudState.productionPlans : [];
-      if (Array.isArray(cloudState.inventoryItems)) this.inventoryItems = cloudState.inventoryItems;
-      if (Array.isArray(cloudState.materialRequests)) this.materialRequests = cloudState.materialRequests;
-      if (Array.isArray(cloudState.inventoryLogs)) this.inventoryLogs = cloudState.inventoryLogs;
-      if (Array.isArray(cloudState.categories) && cloudState.categories.length) this.categories = cloudState.categories;
-      if (Array.isArray(cloudState.machines)) this.machines = cloudState.machines;
-      if (Array.isArray(cloudState.workers)) this.workers = cloudState.workers;
-
-      this.ensureSpecialMachines();
+  // Export all 5 tabs via bulkSync (One-time migration or Force Save overwrite)
+  async exportAllToGoogleSheet() {
+    if (typeof fetch === 'undefined') return false;
+    this._activeWrites++;
+    try {
       this.ensureOrderCalculations();
-      this.lastSaved = cloudState.lastUpdated || new Date().toISOString();
+      const orderRows = (this.orders || []).map(toSheetOrder);
+      const hourlyRows = (this.productionLogs || [])
+        .filter((l) => !isLogDeleted(l, this.deletedLogIds))
+        .map(toSheetHourlyLog);
+      const deliveryRows = (this.deliveryReceivedLogs || [])
+        .filter((l) => !this.isDeliveryLogDeleted(l))
+        .map((l) => toSheetDelivery(l, this.orders));
+      const machineRows = (this.machines || []).map(toSheetMachine);
+      const inventoryRows = (this.inventoryItems || []).map(toSheetInventory);
+
+      await Promise.allSettled([
+        googleSheets.bulkSyncTab(SHEET_TABS.ORDERS, orderRows),
+        googleSheets.bulkSyncTab(SHEET_TABS.HOURLY_LOGS, hourlyRows),
+        googleSheets.bulkSyncTab(SHEET_TABS.DELIVERIES, deliveryRows),
+        googleSheets.bulkSyncTab(SHEET_TABS.MACHINES, machineRows),
+        googleSheets.bulkSyncTab(SHEET_TABS.INVENTORY, inventoryRows),
+      ]);
 
       if (typeof window !== 'undefined') {
         try {
-          const payloadStr = JSON.stringify({
-            activeWorkspace: this.activeWorkspace,
-            activeWorkspaceId: this.activeWorkspace?.id,
-            workspaces: this.workspaces,
-            categories: this.categories,
-            orders: this.orders,
-            machines: this.machines,
-            workers: this.workers,
-            productionLogs: this.productionLogs,
-            deliveryReceivedLogs: this.deliveryReceivedLogs,
-            outsourceConsignments: this.outsourceConsignments || [],
-            productionPlans: this.productionPlans || [],
-            inventoryItems: this.inventoryItems || [],
-            materialRequests: this.materialRequests || [],
-            inventoryLogs: this.inventoryLogs || [],
-            lastSaved: this.lastSaved,
-          });
-          localStorage.setItem(STORAGE_KEY, payloadStr);
-          localStorage.setItem(VAULT_KEY, payloadStr);
-          localStorage.setItem(WORKSPACES_STORAGE_KEY, JSON.stringify(this.workspaces));
-          localStorage.setItem(ACTIVE_WORKSPACE_KEY, JSON.stringify(this.activeWorkspace));
-          localStorage.setItem(ACTIVE_WORKSPACE_ID_KEY, this.activeWorkspace.id);
+          localStorage.setItem('bondtex_gsheet_migrated_v1', new Date().toISOString());
         } catch {}
       }
+      return true;
+    } catch (err) {
+      console.warn('[GoogleSheets exportAll] error:', err?.message);
+      return false;
+    } finally {
+      this._activeWrites = Math.max(0, this._activeWrites - 1);
+    }
+  }
 
-      this.notifySubscribers();
+  // Sync updated Order metrics (Floor_Qty, Production_Qty, Delivery_Qty, Balance_Qty, Status) to Orders tab
+  async syncOrdersToSheet(affectedOrders = []) {
+    if (typeof fetch === 'undefined' || !Array.isArray(affectedOrders) || affectedOrders.length === 0) return;
+    const unique = new Map();
+    affectedOrders.forEach((o) => {
+      if (o && o.id) unique.set(o.id, o);
+    });
+    const nowIso = new Date().toISOString();
+    const promises = Array.from(unique.values()).map((o) =>
+      googleSheets.updateRow(SHEET_TABS.ORDERS, o.id, {
+        Floor_Qty: Number(o.floorProductionQty) || 0,
+        Production_Qty: Number(o.productionQty) || 0,
+        Delivery_Qty: Number(o.deliveryQty) || 0,
+        Balance_Qty: Number(o.balanceQty) || 0,
+        Status: String(o.status || 'Scheduled'),
+        Updated_At: nowIso,
+      })
+    );
+    await Promise.allSettled(promises);
+  }
+
+  // Apply authoritative state fetched from Google Sheet doGet (Google Sheet = Single Source of Truth)
+  applySheetData(sheetData) {
+    if (!sheetData || this._activeWrites > 0) return;
+
+    const digest = JSON.stringify({
+      o: sheetData.Orders,
+      h: sheetData.Hourly_Logs,
+      d: sheetData.Deliveries,
+      m: sheetData.Machines,
+      i: sheetData.Inventory,
+    });
+    if (digest === this._lastSheetDigest) {
       return;
     }
+    this._lastSheetDigest = digest;
 
-    // 2. LIVE CROSS-DEVICE MERGE (SAME WORKSPACE):
-    // Real-time updates from other devices (Phone <-> Web) for the active workspace.
-    const cloudTotProd = Array.isArray(cloudState.orders)
-      ? cloudState.orders.reduce((sum, o) => sum + (Number(o.productionQty) || 0), 0)
-      : 0;
-    const cloudTotOrder = Array.isArray(cloudState.orders)
-      ? cloudState.orders.reduce((sum, o) => sum + (Number(o.orderQty) || 0), 0)
-      : 0;
+    const existingOrdersById = new Map();
+    const existingOrdersByPoSize = new Map();
+    (this.orders || []).forEach((o) => {
+      if (o.id) existingOrdersById.set(o.id, o);
+      existingOrdersByPoSize.set(`${o.poNumber}_${o.size}`, o);
+    });
 
-    // Strict Permanent Hydration Lock:
-    // Never allow incoming state for ws_baseline_2026 to overwrite active live workspace!
-    if ((cloudWsId === 'ws_baseline_2026' || cloudState.activeWorkspace?.id === 'ws_baseline_2026') && localWsId && localWsId !== 'ws_baseline_2026') {
-      console.warn(`[Sync Guard] Blocked baseline workspace resurrection (ws_baseline_2026) while active workspace is ${localWsId}.`);
-      return;
-    }
+    const existingLogsById = new Map();
+    (this.productionLogs || []).forEach((l) => {
+      if (l.id) existingLogsById.set(l.id, l);
+    });
 
-    if (cloudState.activeWorkspace) {
-      this.activeWorkspace = { ...this.activeWorkspace, ...cloudState.activeWorkspace };
-    }
-    if (Array.isArray(cloudState.workspaces)) {
-      this.workspaces = cloudState.workspaces;
-    }
-    if (Array.isArray(cloudState.orders)) {
-      this.orders = cloudState.orders;
-    }
-    if (Array.isArray(cloudState.productionLogs)) {
-      const mergedMap = new Map();
-      cloudState.productionLogs.forEach((l) => {
-        if (!l || isLogDeleted(l, this.deletedLogIds)) return;
-        const id = l.id || makeLogFingerprint(l);
-        mergedMap.set(id, l);
+    const existingDelivById = new Map();
+    (this.deliveryReceivedLogs || []).forEach((l) => {
+      if (l.id) existingDelivById.set(l.id, l);
+    });
+
+    const existingMachinesById = new Map();
+    (this.machines || []).forEach((m) => {
+      if (m.code) existingMachinesById.set(m.code.toLowerCase(), m);
+      if (m.id) existingMachinesById.set(m.id.toLowerCase(), m);
+    });
+    const seedMachinesById = new Map();
+    initialMachines.forEach((m) => {
+      if (m.code) seedMachinesById.set(m.code.toLowerCase(), m);
+      if (m.id) seedMachinesById.set(m.id.toLowerCase(), m);
+    });
+
+    const existingInvById = new Map();
+    (this.inventoryItems || []).forEach((it) => {
+      if (it.id) existingInvById.set(it.id, it);
+      if (it.code) existingInvById.set(it.code, it);
+    });
+    const seedInvById = new Map();
+    initialInventoryItems.forEach((it) => {
+      if (it.id) seedInvById.set(it.id, it);
+      if (it.code) seedInvById.set(it.code, it);
+    });
+
+    // 1. Orders (Sheet is authoritative)
+    if (Array.isArray(sheetData.Orders)) {
+      this.orders = sheetData.Orders.map((row) => {
+        const oid = String(row.Order_ID || '').trim();
+        const poSz = `${String(row.PO_Number || '').trim()}_${String(row.Size ?? '').trim()}`;
+        const existing = existingOrdersById.get(oid) || existingOrdersByPoSize.get(poSz) || null;
+        return fromSheetOrder(row, existing);
       });
-      // Only preserve un-synced optimistic local logs created in the last 30 seconds
-      const nowTime = Date.now();
-      (this.productionLogs || []).forEach((l) => {
-        if (!l || isLogDeleted(l, this.deletedLogIds)) return;
-        const id = l.id || makeLogFingerprint(l);
-        if (!mergedMap.has(id)) {
-          const createdTime = new Date(l.timestamp || l.createdAt || 0).getTime();
-          if (nowTime - createdTime < 30000) {
-            mergedMap.set(id, l);
-          }
+    }
+
+    // 2. Machines (Sheet is authoritative)
+    if (Array.isArray(sheetData.Machines)) {
+      this.machines = sheetData.Machines
+        .filter((row) => {
+          const id = String(row.Machine_ID || '').toLowerCase();
+          const name = String(row.Name || '').toLowerCase();
+          return id !== 'mch-cmp' && !name.includes('compress');
+        })
+        .map((row) => {
+          const mid = String(row.Machine_ID || '').trim().toLowerCase();
+          const existing = existingMachinesById.get(mid) || null;
+          const seed = seedMachinesById.get(mid) || null;
+          return fromSheetMachine(row, existing, seed);
+        });
+    }
+
+    // 3. Hourly_Logs (Sheet is authoritative + keep any in-flight optimistic appends)
+    if (Array.isArray(sheetData.Hourly_Logs)) {
+      const sheetLogs = sheetData.Hourly_Logs.map((row) => {
+        const lid = String(row.Log_ID || '').trim();
+        const existing = existingLogsById.get(lid) || null;
+        return fromSheetHourlyLog(row, this.orders, this.machines, existing);
+      });
+
+      const sheetIds = new Set(sheetLogs.map((l) => l.id));
+      for (const [pendId, pendLog] of this._pendingAppends.entries()) {
+        if (sheetIds.has(pendId)) {
+          this._pendingAppends.delete(pendId);
+        } else {
+          sheetLogs.unshift(pendLog);
         }
-      });
-      this.productionLogs = Array.from(mergedMap.values()).sort((a, b) => {
+      }
+
+      this.productionLogs = sheetLogs.sort((a, b) => {
         const tA = new Date(a.timestamp || a.date || 0).getTime();
         const tB = new Date(b.timestamp || b.date || 0).getTime();
         return tB - tA;
       });
     }
-    if (Array.isArray(cloudState.deliveryReceivedLogs)) {
-      this.deliveryReceivedLogs = cloudState.deliveryReceivedLogs.filter((l) => !this.isDeliveryLogDeleted(l));
-    }
-    if (Array.isArray(cloudState.outsourceConsignments)) {
-      this.outsourceConsignments = cloudState.outsourceConsignments;
-    }
-    if (Array.isArray(cloudState.productionPlans)) {
-      this.productionPlans = cloudState.productionPlans;
-    }
-    if (Array.isArray(cloudState.inventoryItems)) {
-      this.inventoryItems = cloudState.inventoryItems;
-    }
-    if (Array.isArray(cloudState.materialRequests)) {
-      this.materialRequests = cloudState.materialRequests;
-    }
-    if (Array.isArray(cloudState.inventoryLogs)) {
-      this.inventoryLogs = cloudState.inventoryLogs;
-    }
-    if (Array.isArray(cloudState.categories) && cloudState.categories.length) {
-      this.categories = cloudState.categories;
-    }
-    if (Array.isArray(cloudState.machines)) {
-      this.machines = cloudState.machines
-        .filter(
-          (m) => m.id !== 'MCH-CMP' && m.code !== 'MCH-CMP' && !((m.name || '').toLowerCase().includes('compress'))
-        )
-        .map((m) => {
-          if (Array.isArray(m.todayLogs)) {
-            const sanitizedLogs = m.todayLogs.filter(
-              (l) => (!l.id || !l.id.startsWith('LOG-OPT')) && !isLogDeleted(l, this.deletedLogIds)
-            );
-            return {
-              ...m,
-              todayLogs: sanitizedLogs,
-              todayProduced: sanitizedLogs.reduce((sum, l) => sum + (Number(l.qty) || 0), 0),
-            };
-          }
-          return m;
-        });
-    }
-    if (Array.isArray(cloudState.workers)) {
-      this.workers = cloudState.workers;
+
+    // 4. Deliveries (Sheet is authoritative + keep any in-flight optimistic appends)
+    if (Array.isArray(sheetData.Deliveries)) {
+      const sheetDelivs = sheetData.Deliveries.map((row) => {
+        const did = String(row.Delivery_ID || '').trim();
+        const existing = existingDelivById.get(did) || null;
+        return fromSheetDelivery(row, this.orders, existing);
+      });
+
+      const sheetDelivIds = new Set(sheetDelivs.map((d) => d.id));
+      for (const [pendId, pendDeliv] of this._pendingDeliveryAppends.entries()) {
+        if (sheetDelivIds.has(pendId)) {
+          this._pendingDeliveryAppends.delete(pendId);
+        } else {
+          sheetDelivs.unshift(pendDeliv);
+        }
+      }
+
+      this.deliveryReceivedLogs = sheetDelivs.sort((a, b) => {
+        const tA = new Date(a.timestamp || a.date || 0).getTime();
+        const tB = new Date(b.timestamp || b.date || 0).getTime();
+        return tB - tA;
+      });
     }
 
-    // Clear zero-reset flags once live production data exists
-    if (cloudTotProd > 0 || (this.productionLogs && this.productionLogs.length > 0)) {
-      if (this.activeWorkspace) this.activeWorkspace.isZeroReset = false;
-      this.isIntentionalReset = false;
+    // 5. Inventory (Sheet is authoritative)
+    if (Array.isArray(sheetData.Inventory)) {
+      this.inventoryItems = sheetData.Inventory.map((row) => {
+        const iid = String(row.Item_ID || '').trim();
+        const mcode = String(row.Material_Code || '').trim();
+        const existing = existingInvById.get(iid) || existingInvById.get(mcode) || null;
+        const seed = seedInvById.get(iid) || seedInvById.get(mcode) || null;
+        return fromSheetInventory(row, existing, seed);
+      });
     }
 
-    this.ensureSpecialMachines();
-    this.ensureOrderCalculations();
-    this.lastSaved = cloudState.lastUpdated || new Date().toISOString();
+    // Rebuild each machine's todayLogs & todayProduced strictly from active productionLogs
+    const todayIso = new Date().toISOString().slice(0, 10);
+    this.machines = (this.machines || []).map((m) => {
+      const mId = (m.code || m.id || '').toLowerCase();
+      const todayMachLogs = (this.productionLogs || []).filter(
+        (l) => ((l.machineId || l.machineCode || '').toLowerCase() === mId) && (l.date || '').slice(0, 10) === todayIso
+      );
+      const todaySum = todayMachLogs.reduce((s, l) => s + (Number(l.qty) || 0), 0);
+      return {
+        ...m,
+        todayLogs: todayMachLogs,
+        todayProduced: todaySum,
+        todayOutput: todaySum,
+      };
+    });
 
     if (!this.activeWorkspace || !this.activeWorkspace.id || this.activeWorkspace.id === 'ws_baseline_2026') {
       this.activeWorkspace = { ...DEFAULT_WORKSPACE };
     }
 
-    if (typeof window !== 'undefined') {
-      try {
-        const payloadStr = JSON.stringify({
-          activeWorkspace: this.activeWorkspace,
-          activeWorkspaceId: this.activeWorkspace?.id,
-          workspaces: this.workspaces || [],
-          categories: this.categories,
-          orders: this.orders,
-          machines: this.machines,
-          workers: this.workers,
-          productionLogs: this.productionLogs,
-          deliveryReceivedLogs: this.deliveryReceivedLogs,
-          outsourceConsignments: this.outsourceConsignments || [],
-          productionPlans: this.productionPlans || [],
-          inventoryItems: this.inventoryItems || [],
-          materialRequests: this.materialRequests || [],
-          inventoryLogs: this.inventoryLogs || [],
-          lastSaved: this.lastSaved,
-        });
-        localStorage.setItem(STORAGE_KEY, payloadStr);
-        localStorage.setItem(VAULT_KEY, payloadStr);
-        if (this.activeWorkspace) {
-          localStorage.setItem(ACTIVE_WORKSPACE_KEY, JSON.stringify(this.activeWorkspace));
-          if (this.activeWorkspace.id) {
-            localStorage.setItem(ACTIVE_WORKSPACE_ID_KEY, this.activeWorkspace.id);
-          }
-        }
-        localStorage.setItem(WORKSPACES_STORAGE_KEY, JSON.stringify(this.workspaces || []));
-        localStorage.setItem(ACTIVE_WORKSPACE_KEY, JSON.stringify(this.activeWorkspace));
-        if (this.activeWorkspace?.id) {
-          localStorage.setItem(ACTIVE_WORKSPACE_ID_KEY, this.activeWorkspace.id);
-        }
-      } catch {
-        // ignore storage quota errors
-      }
-    }
-
+    this.ensureOrderCalculations();
+    this.lastSaved = sheetData.lastSynced || new Date().toISOString();
+    this.lastAppliedCloudTimestamp = this.lastSaved;
+    this.persistLocalCache();
     this.notifySubscribers();
   }
 
   async init() {
-    // Background cloud hydration with 3.5s timeout (never blocks instant UI rendering)
     if (typeof fetch !== 'undefined') {
       try {
-        const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve('timeout'), 3500));
-        const syncPromise = Promise.allSettled([
-          firebaseRealtime.getActiveWorkspacePointer(),
-          firebaseRealtime.pullState(),
-          firebaseRealtime.pullInventory(),
-          firebaseRealtime.pullDeletedLogIds(),
-          firebaseRealtime.pullDeletedDeliveryLogIds(),
-        ]);
+        const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve('timeout'), 6000));
+        const raceResult = await Promise.race([googleSheets.pullAllTabs(), timeoutPromise]);
 
-        const raceResult = await Promise.race([syncPromise, timeoutPromise]);
-        if (raceResult !== 'timeout' && Array.isArray(raceResult)) {
-          const [ptrRes, stateRes, invRes, delRes, delDelivRes] = raceResult;
-          const cloudActivePointer = ptrRes.status === 'fulfilled' ? ptrRes.value : null;
-          const cloudState = stateRes.status === 'fulfilled' ? stateRes.value : null;
-          const cloudInventory = invRes.status === 'fulfilled' ? invRes.value : null;
-          const cloudDeletedLogs = delRes.status === 'fulfilled' && Array.isArray(delRes.value) ? delRes.value : [];
-          const cloudDeletedDeliveryLogs = delDelivRes?.status === 'fulfilled' && Array.isArray(delDelivRes.value) ? delDelivRes.value : [];
+        if (raceResult && raceResult !== 'timeout') {
+          const isSheetCompletelyEmpty =
+            raceResult.Orders.length === 0 &&
+            raceResult.Hourly_Logs.length === 0 &&
+            raceResult.Deliveries.length === 0 &&
+            raceResult.Machines.length === 0 &&
+            raceResult.Inventory.length === 0;
 
-          if (cloudDeletedLogs.length > 0) {
-            if (!this.deletedLogIds) this.deletedLogIds = new Set();
-            cloudDeletedLogs.forEach((id) => this.deletedLogIds.add(id));
-            try {
-              localStorage.setItem('bondtex_deleted_logs', JSON.stringify(Array.from(this.deletedLogIds)));
-            } catch {}
+          const alreadyMigrated =
+            typeof window !== 'undefined' && Boolean(localStorage.getItem('bondtex_gsheet_migrated_v1'));
+
+          if (isSheetCompletelyEmpty && !alreadyMigrated) {
+            // Initial One-Time Data Export (Web App -> Google Sheet)
+            await this.exportAllToGoogleSheet();
+          } else {
+            this.applySheetData(raceResult);
           }
-
-          if (cloudDeletedDeliveryLogs.length > 0) {
-            if (!this.deletedDeliveryLogIds) this.deletedDeliveryLogIds = new Set();
-            cloudDeletedDeliveryLogs.forEach((id) => this.deletedDeliveryLogIds.add(id));
-            try {
-              localStorage.setItem('bondtex_deleted_delivery_logs', JSON.stringify(Array.from(this.deletedDeliveryLogIds)));
-            } catch {}
-          }
-
-          // 1. Strict Inventory Hydration from Cloud Ground Truth
-          if (cloudInventory && Array.isArray(cloudInventory.inventoryItems)) {
-            this.inventoryItems = cloudInventory.inventoryItems;
-            if (Array.isArray(cloudInventory.materialRequests)) this.materialRequests = cloudInventory.materialRequests;
-            if (Array.isArray(cloudInventory.inventoryLogs)) this.inventoryLogs = cloudInventory.inventoryLogs;
-          } else if (cloudState && Array.isArray(cloudState.inventoryItems)) {
-            this.inventoryItems = cloudState.inventoryItems;
-            if (Array.isArray(cloudState.materialRequests)) this.materialRequests = cloudState.materialRequests;
-            if (Array.isArray(cloudState.inventoryLogs)) this.inventoryLogs = cloudState.inventoryLogs;
-          }
-
-          // 2. Strict Workspaces List Hydration from Cloud
-          if (cloudState && Array.isArray(cloudState.workspaces) && cloudState.workspaces.length > 0) {
-            this.workspaces = cloudState.workspaces;
-          }
-
-          // 3. Strict Active Workspace Hydration from Cloud Active Pointer
-          let rawTargetActiveId = cloudActivePointer?.id || cloudState?.activeWorkspaceId || cloudState?.activeWorkspace?.id;
-          // Permanent Hydration Lock: Never hydrate ws_baseline_2026
-          if (!rawTargetActiveId || rawTargetActiveId === 'ws_baseline_2026' || rawTargetActiveId === 'ws_1793848480892_9ts9r') {
-            rawTargetActiveId = 'ws_live_production_vs';
-          }
-          const targetActiveId = rawTargetActiveId;
-
-          if (targetActiveId) {
-            const isCloudMatching = Boolean(
-              cloudState &&
-              (cloudState.activeWorkspaceId === targetActiveId || cloudState.activeWorkspace?.id === targetActiveId)
-            );
-
-            const isVsLiveTarget = targetActiveId === 'ws_live_production_vs' || targetActiveId === 'ws_1793848480892_9ts9r';
-            if (isCloudMatching) {
-              this.activeWorkspace = cloudState.activeWorkspace || cloudActivePointer || {
-                id: isVsLiveTarget ? 'ws_live_production_vs' : targetActiveId,
-                buyerName: isVsLiveTarget ? 'VS' : (cloudState.buyerName || 'Active Order'),
-                name: isVsLiveTarget ? 'VS Live Production' : (cloudState.name || 'Live Order'),
-                status: 'Active',
-              };
-              if (isVsLiveTarget) {
-                this.activeWorkspace.id = 'ws_live_production_vs';
-                this.activeWorkspace.buyerName = 'VS';
-                this.activeWorkspace.name = 'VS Live Production';
-              }
-              this.orders = Array.isArray(cloudState.orders) ? cloudState.orders : [];
-              this.productionLogs = (Array.isArray(cloudState.productionLogs) ? cloudState.productionLogs : [])
-                .filter((l) => !isLogDeleted(l, this.deletedLogIds));
-              this.deliveryReceivedLogs = (Array.isArray(cloudState.deliveryReceivedLogs) ? cloudState.deliveryReceivedLogs : [])
-                .filter((l) => !this.isDeliveryLogDeleted(l));
-              this.outsourceConsignments = Array.isArray(cloudState.outsourceConsignments) ? cloudState.outsourceConsignments : [];
-              this.productionPlans = Array.isArray(cloudState.productionPlans) ? cloudState.productionPlans : [];
-              if (Array.isArray(cloudState.categories) && cloudState.categories.length) this.categories = cloudState.categories;
-              if (Array.isArray(cloudState.machines)) this.machines = cloudState.machines;
-              if (Array.isArray(cloudState.workers)) this.workers = cloudState.workers;
-            } else {
-              let targetWs = (this.workspaces || []).find((w) => w.id === targetActiveId);
-              if (!targetWs || !Array.isArray(targetWs.orders) || targetWs.orders.length === 0) {
-                targetWs = await firebaseRealtime.getWorkspaceArchive(targetActiveId);
-              }
-              if (targetWs) {
-                this.activeWorkspace = {
-                  id: isVsLiveTarget ? 'ws_live_production_vs' : targetWs.id,
-                  buyerName: isVsLiveTarget ? 'VS' : (targetWs.buyerName || 'Active Order'),
-                  name: isVsLiveTarget ? 'VS Live Production' : (targetWs.name || `Order - ${targetWs.buyerName || targetWs.id}`),
-                  notes: targetWs.notes || '',
-                  status: 'Active',
-                  createdAt: targetWs.createdAt || new Date().toISOString(),
-                  isZeroReset: targetWs.isZeroReset || false,
-                };
-                this.orders = Array.isArray(targetWs.orders) ? targetWs.orders : [];
-                this.productionLogs = (Array.isArray(targetWs.productionLogs) ? targetWs.productionLogs : [])
-                  .filter((l) => !isLogDeleted(l, this.deletedLogIds));
-                this.deliveryReceivedLogs = (Array.isArray(targetWs.deliveryReceivedLogs) ? targetWs.deliveryReceivedLogs : [])
-                  .filter((l) => !this.isDeliveryLogDeleted(l));
-                this.outsourceConsignments = Array.isArray(targetWs.outsourceConsignments) ? targetWs.outsourceConsignments : [];
-                this.productionPlans = Array.isArray(targetWs.productionPlans) ? targetWs.productionPlans : [];
-              } else if (cloudState && (cloudState.activeWorkspaceId || cloudState.activeWorkspace)) {
-                this.applyCloudState(cloudState);
-              }
-            }
-          } else if (cloudState && (cloudState.activeWorkspaceId || cloudState.activeWorkspace)) {
-            this.applyCloudState(cloudState);
-          }
-
-          if (this.activeWorkspace && this.activeWorkspace.id) {
-            const actIdx = (this.workspaces || []).findIndex((w) => w.id === this.activeWorkspace.id);
-            const actObj = {
-              ...this.activeWorkspace,
-              status: 'Active',
-            };
-            if (actIdx >= 0) {
-              this.workspaces[actIdx] = { ...this.workspaces[actIdx], ...actObj };
-            } else {
-              this.workspaces.unshift(actObj);
-            }
-
-            if (typeof window !== 'undefined') {
-              try {
-                localStorage.setItem(ACTIVE_WORKSPACE_KEY, JSON.stringify(this.activeWorkspace));
-                localStorage.setItem(ACTIVE_WORKSPACE_ID_KEY, this.activeWorkspace.id);
-              } catch {}
-            }
-          }
-
-          this.ensureSpecialMachines();
-          this.ensureOrderCalculations();
-
-          if (cloudState && cloudState.lastUpdated) {
-            this.lastSaved = cloudState.lastUpdated;
-            this.lastAppliedCloudTimestamp = cloudState.lastUpdated;
-          }
-
-          this.notifySubscribers();
+          this._lastPullAt = Date.now();
         }
       } catch (err) {
-        console.warn('Initial background cloud sync error:', err);
+        console.warn('Initial Google Sheet hydration note:', err?.message);
       }
 
-      // Connect SSE Listener (real-time stream without polling flooding)
-      this.unsubscribeCloud = firebaseRealtime.listenToChanges((cloudState) => {
-        if (cloudState) {
-          this.applyCloudState(cloudState);
+      // Live 2-Way Sync: Poll Google Sheet doGet every 5 seconds
+      this.unsubscribeCloud = googleSheets.listenToChanges((sheetData) => {
+        if (sheetData) {
+          this._lastPullAt = Date.now();
+          this.applySheetData(sheetData);
         }
-      });
+      }, 5000);
     }
 
     this.initialized = true;
     return true;
   }
 
-  async pullCloudState() {
-    if (typeof window === 'undefined') return null;
+  async pullCloudState(force = false) {
+    if (typeof window === 'undefined' || typeof fetch === 'undefined') return null;
+    if (this._activeWrites > 0) {
+      return { success: true, activeWorkspace: this.activeWorkspace, skippedDuringWrite: true };
+    }
+    const now = Date.now();
+    if (!force && now - this._lastPullAt < 4500) {
+      return { success: true, activeWorkspace: this.activeWorkspace, throttled: true };
+    }
     try {
-      // High-speed lightweight check: query 30-byte lastUpdated timestamp first to prevent connection flooding
-      const remoteLastUpdated = await firebaseRealtime.pullLastUpdated();
-      if (remoteLastUpdated && remoteLastUpdated === this.lastSaved && this.productionLogs?.length > 0) {
-        return { success: true, activeWorkspace: this.activeWorkspace, noChange: true };
-      }
-
-      const [cloudActivePointer, cloudState, cloudInventory, cloudDeletedLogs, cloudDeletedDeliveryLogs] = await Promise.all([
-        firebaseRealtime.getActiveWorkspacePointer(),
-        firebaseRealtime.pullState(),
-        firebaseRealtime.pullInventory(),
-        firebaseRealtime.pullDeletedLogIds(),
-        firebaseRealtime.pullDeletedDeliveryLogIds(),
-      ]);
-
-      if (Array.isArray(cloudDeletedLogs) && cloudDeletedLogs.length > 0) {
-        if (!this.deletedLogIds) this.deletedLogIds = new Set();
-        cloudDeletedLogs.forEach((id) => this.deletedLogIds.add(id));
-      }
-
-      if (Array.isArray(cloudDeletedDeliveryLogs) && cloudDeletedDeliveryLogs.length > 0) {
-        if (!this.deletedDeliveryLogIds) this.deletedDeliveryLogIds = new Set();
-        cloudDeletedDeliveryLogs.forEach((id) => this.deletedDeliveryLogIds.add(id));
-      }
-
-      if (cloudInventory && Array.isArray(cloudInventory.inventoryItems) && cloudInventory.inventoryItems.length > 0) {
-        this.inventoryItems = cloudInventory.inventoryItems;
-        if (Array.isArray(cloudInventory.materialRequests)) this.materialRequests = cloudInventory.materialRequests;
-        if (Array.isArray(cloudInventory.inventoryLogs)) this.inventoryLogs = cloudInventory.inventoryLogs;
-      }
-
-      if (cloudState) {
-        if (!Array.isArray(cloudState.inventoryItems) || cloudState.inventoryItems.length === 0) {
-          cloudState.inventoryItems = this.inventoryItems;
-          cloudState.materialRequests = this.materialRequests;
-          cloudState.inventoryLogs = this.inventoryLogs;
-        }
-      }
-
-      let targetActiveId = cloudActivePointer?.id || cloudState?.activeWorkspaceId || cloudState?.activeWorkspace?.id;
-      // Permanent Hydration Lock: Never switch to ws_baseline_2026
-      if (!targetActiveId || targetActiveId === 'ws_baseline_2026') {
-        targetActiveId = this.activeWorkspace?.id || DEFAULT_WORKSPACE.id;
-      }
-      if (targetActiveId && targetActiveId !== this.activeWorkspace?.id) {
-        if (cloudState && (cloudState.activeWorkspaceId === targetActiveId || cloudState.activeWorkspace?.id === targetActiveId)) {
-          this.applyCloudState(cloudState);
-        } else {
-          let targetWs = this.workspaces.find((w) => w.id === targetActiveId);
-          if (!targetWs) {
-            targetWs = await firebaseRealtime.getWorkspaceArchive(targetActiveId);
-          }
-          if (targetWs) {
-            this.switchOrderWorkspace(targetActiveId);
-          } else if (cloudState) {
-            this.applyCloudState(cloudState);
-          }
-        }
-      } else if (cloudState) {
-        this.applyCloudState(cloudState);
+      this._lastPullAt = now;
+      const sheetData = await googleSheets.pullAllTabs();
+      if (sheetData) {
+        this.applySheetData(sheetData);
       }
       return { success: true, activeWorkspace: this.activeWorkspace };
     } catch (e) {
@@ -845,9 +668,8 @@ class ClientDatabaseStore {
         const lColour = (l.colour || '').toLowerCase().trim();
 
         if (lSize !== oSize) return false;
-        if (lPo && oPo && lPo === oPo) return true;
+        if (lPo && oPo) return lPo === oPo;
         if (lColour && oColour && (oColour.includes(lColour) || lColour.includes(oColour))) return true;
-        if ((!lColour || !oColour) && lPo && oPo && lPo === oPo) return true;
         return false;
       });
 
@@ -860,9 +682,8 @@ class ClientDatabaseStore {
         const lColour = (l.colour || '').toLowerCase().trim();
 
         if (lSize !== oSize) return false;
-        if (lPo && oPo && lPo === oPo) return true;
+        if (lPo && oPo) return lPo === oPo;
         if (lColour && oColour && (oColour.includes(lColour) || lColour.includes(oColour))) return true;
-        if ((!lColour || !oColour) && lPo && oPo && lPo === oPo) return true;
         return false;
       });
 
@@ -895,87 +716,10 @@ class ClientDatabaseStore {
         this.activeWorkspace = { ...DEFAULT_WORKSPACE };
       }
 
-      const payload = {
-        activeWorkspace: this.activeWorkspace,
-        activeWorkspaceId: this.activeWorkspace.id,
-        workspaces: this.getCleanWorkspacesList(),
-        categories: this.categories,
-        orders: this.orders,
-        machines: this.machines,
-        workers: this.workers,
-        productionLogs: this.productionLogs,
-        deliveryReceivedLogs: this.deliveryReceivedLogs,
-        outsourceConsignments: this.outsourceConsignments || [],
-        productionPlans: this.productionPlans || [],
-        inventoryItems: this.inventoryItems || [],
-        materialRequests: this.materialRequests || [],
-        inventoryLogs: this.inventoryLogs || [],
-        lastSaved: nowIso,
-        lastUpdated: nowIso,
-        lastDeviceId: this.deviceId,
-      };
+      this.persistLocalCache();
 
-      if (typeof window !== 'undefined') {
-        try {
-          const payloadStr = JSON.stringify(payload);
-          localStorage.setItem(STORAGE_KEY, payloadStr);
-          localStorage.setItem(VAULT_KEY, payloadStr);
-          localStorage.setItem(WORKSPACES_STORAGE_KEY, JSON.stringify(this.workspaces || []));
-          localStorage.setItem(ACTIVE_WORKSPACE_KEY, JSON.stringify(this.activeWorkspace));
-          if (this.activeWorkspace?.id) {
-            localStorage.setItem(ACTIVE_WORKSPACE_ID_KEY, this.activeWorkspace.id);
-          }
-        } catch {
-          // ignore quota
-        }
-      }
-
-      // Automatically broadcast state to Firebase Realtime Database and AWAIT confirmation
       if (broadcastToCloud && typeof fetch !== 'undefined') {
-        // Smart merge with cloud production logs before saving to prevent clobbering concurrent machine entries (e.g. Cutting vs Loop Insert)
-        if (!this.isIntentionalReset && !this.activeWorkspace?.isZeroReset) {
-          try {
-            const cloudState = await firebaseRealtime.pullState();
-            if (cloudState && Array.isArray(cloudState.productionLogs)) {
-              const mergedMap = new Map();
-              // 1. Existing cloud logs (strictly excluding deleted logs)
-              cloudState.productionLogs.forEach((l) => {
-                if (!l || isLogDeleted(l, this.deletedLogIds)) return;
-                const id = l.id || makeLogFingerprint(l);
-                mergedMap.set(id, l);
-              });
-              // 2. Local logs (strictly excluding deleted logs)
-              (this.productionLogs || []).forEach((l) => {
-                if (!l || isLogDeleted(l, this.deletedLogIds)) return;
-                const id = l.id || makeLogFingerprint(l);
-                mergedMap.set(id, l);
-              });
-              this.productionLogs = Array.from(mergedMap.values()).sort((a, b) => {
-                const tA = new Date(a.timestamp || a.date || 0).getTime();
-                const tB = new Date(b.timestamp || b.date || 0).getTime();
-                return tB - tA;
-              });
-              payload.productionLogs = this.productionLogs;
-            }
-          } catch {
-            // offline, proceed with local
-          }
-        }
-
-        const promises = [
-          firebaseRealtime.setActiveWorkspacePointer(this.activeWorkspace),
-          firebaseRealtime.pushState(payload),
-          firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs),
-          firebaseRealtime.saveWorkspaceArchive({
-            ...this.activeWorkspace,
-            orders: this.orders,
-            productionLogs: this.productionLogs,
-            deliveryReceivedLogs: this.deliveryReceivedLogs,
-            outsourceConsignments: this.outsourceConsignments || [],
-            productionPlans: this.productionPlans || [],
-          }),
-        ];
-        await Promise.allSettled(promises);
+        await this.exportAllToGoogleSheet();
       }
 
       this.notifySubscribers();
@@ -986,7 +730,7 @@ class ClientDatabaseStore {
     }
   }
 
-  // Forcefully push the entire current local state/data directly to Firebase Realtime Database
+  // Forcefully push the entire current local state/data directly to Google Sheets (bulkSync across all 5 tabs)
   async forceSaveToCloud() {
     try {
       this.ensureOrderCalculations();
@@ -997,57 +741,10 @@ class ClientDatabaseStore {
         this.activeWorkspace = { ...DEFAULT_WORKSPACE };
       }
 
-      const payload = {
-        activeWorkspace: this.activeWorkspace,
-        activeWorkspaceId: this.activeWorkspace.id,
-        workspaces: this.getCleanWorkspacesList(),
-        categories: this.categories,
-        orders: this.orders,
-        machines: this.machines,
-        workers: this.workers,
-        productionLogs: this.productionLogs,
-        deliveryReceivedLogs: this.deliveryReceivedLogs,
-        outsourceConsignments: this.outsourceConsignments || [],
-        productionPlans: this.productionPlans || [],
-        inventoryItems: this.inventoryItems || [],
-        materialRequests: this.materialRequests || [],
-        inventoryLogs: this.inventoryLogs || [],
-        lastSaved: nowIso,
-        lastUpdated: nowIso,
-        lastDeviceId: this.deviceId,
-      };
+      this.persistLocalCache();
 
-      if (typeof window !== 'undefined') {
-        try {
-          const payloadStr = JSON.stringify(payload);
-          localStorage.setItem(STORAGE_KEY, payloadStr);
-          localStorage.setItem(VAULT_KEY, payloadStr);
-          localStorage.setItem(WORKSPACES_STORAGE_KEY, JSON.stringify(this.workspaces || []));
-          localStorage.setItem(ACTIVE_WORKSPACE_KEY, JSON.stringify(this.activeWorkspace));
-          if (this.activeWorkspace?.id) {
-            localStorage.setItem(ACTIVE_WORKSPACE_ID_KEY, this.activeWorkspace.id);
-          }
-        } catch (storageErr) {
-          console.warn('LocalStorage save warning:', storageErr);
-        }
-      }
-
-      // Overwrite all dedicated Firebase endpoints synchronously
       if (typeof fetch !== 'undefined') {
-        const promises = [
-          firebaseRealtime.setActiveWorkspacePointer(this.activeWorkspace),
-          firebaseRealtime.pushState(payload),
-          firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs),
-          firebaseRealtime.saveWorkspaceArchive({
-            ...this.activeWorkspace,
-            orders: this.orders,
-            productionLogs: this.productionLogs,
-            deliveryReceivedLogs: this.deliveryReceivedLogs,
-            outsourceConsignments: this.outsourceConsignments || [],
-            productionPlans: this.productionPlans || [],
-          }),
-        ];
-        await Promise.allSettled(promises);
+        await this.exportAllToGoogleSheet();
       }
 
       this.notifySubscribers();
@@ -1062,10 +759,10 @@ class ClientDatabaseStore {
           machines: (this.machines || []).length,
           workers: (this.workers || []).length,
         },
-        message: 'Database Updated Successfully',
+        message: 'Google Sheet Database Synchronized Successfully',
       };
     } catch (err) {
-      console.error('Force save to cloud error:', err);
+      console.error('Force save to Google Sheet error:', err);
       throw err;
     }
   }
@@ -1077,11 +774,6 @@ class ClientDatabaseStore {
   getActiveWorkspace() {
     if (!this.activeWorkspace || !this.activeWorkspace.id || this.activeWorkspace.id === 'ws_baseline_2026' || this.activeWorkspace.id === 'ws_1793848480892_9ts9r') {
       this.activeWorkspace = { ...DEFAULT_WORKSPACE };
-    }
-    if (this.activeWorkspace.id === 'ws_live_production_vs' || this.activeWorkspace.id === 'ws_1793848480892_9ts9r') {
-      this.activeWorkspace.id = 'ws_live_production_vs';
-      this.activeWorkspace.buyerName = 'VS';
-      this.activeWorkspace.name = 'VS Live Production';
     }
     return {
       ...this.activeWorkspace,
@@ -1243,21 +935,12 @@ class ClientDatabaseStore {
     };
     this.workspaces.unshift(newWorkspaceSnapshot);
 
-    // 4. Update the singular active workspace pointer and archives in Firebase immediately and await
-    if (typeof fetch !== 'undefined') {
-      await Promise.allSettled([
-        firebaseRealtime.setActiveWorkspacePointer(newWorkspace),
-        firebaseRealtime.saveWorkspaceArchive(currentSnapshot),
-        firebaseRealtime.saveWorkspaceArchive(newWorkspaceSnapshot),
-      ]);
-    }
-
-    // 5. Activate intentional reset guard and timestamps
+    // 4. Activate intentional reset guard and timestamps
     this.isIntentionalReset = true;
     this.lastSaved = nowIso;
     this.lastAppliedCloudTimestamp = nowIso;
 
-    // 6. FORCE-PUSH the zeroed state directly to Firebase RTDB as the new ground truth
+    // 5. FORCE-PUSH the zeroed state directly to Google Sheets via bulkSync
     await this.forceSaveToCloud();
 
     return {
@@ -1306,11 +989,8 @@ class ClientDatabaseStore {
       }
     }
 
-    // 2. Find target workspace in archives, or pull from Firebase RTDB
+    // 2. Find target workspace in local archives or LocalStorage
     let targetWs = this.workspaces.find((w) => w.id === targetWorkspaceId);
-    if (!targetWs && typeof fetch !== 'undefined') {
-      targetWs = await firebaseRealtime.getWorkspaceArchive(targetWorkspaceId);
-    }
     if (!targetWs && typeof window !== 'undefined') {
       try {
         const rawArchives = localStorage.getItem(WORKSPACES_STORAGE_KEY);
@@ -1365,32 +1045,11 @@ class ClientDatabaseStore {
 
     this.ensureOrderCalculations();
 
-    // 4. Update the singular active workspace pointer in Firebase & LocalStorage immediately and await
-    if (typeof fetch !== 'undefined') {
-      const promises = [
-        firebaseRealtime.setActiveWorkspacePointer(activeWsObj),
-      ];
-      if (currentSnapshot) {
-        promises.push(firebaseRealtime.saveWorkspaceArchive(currentSnapshot));
-      }
-      promises.push(
-        firebaseRealtime.saveWorkspaceArchive({
-          ...activeWsObj,
-          orders: this.orders,
-          productionLogs: this.productionLogs,
-          deliveryReceivedLogs: this.deliveryReceivedLogs,
-          outsourceConsignments: this.outsourceConsignments,
-          productionPlans: this.productionPlans,
-        })
-      );
-      await Promise.allSettled(promises);
-    }
-
     this.isIntentionalReset = isTargetZero;
     this.lastSaved = nowIso;
     this.lastAppliedCloudTimestamp = nowIso;
 
-    // 5. Force-push to overwrite cloud ground truth
+    // 4. Force-push to overwrite Google Sheets with switched workspace
     await this.forceSaveToCloud();
 
     return {
@@ -1405,10 +1064,8 @@ class ClientDatabaseStore {
       throw new Error('Cannot delete the currently active order workspace. Switch to another order first.');
     }
     this.workspaces = this.workspaces.filter((w) => w.id !== workspaceId);
-    if (typeof fetch !== 'undefined') {
-      await firebaseRealtime.deleteWorkspaceArchive(workspaceId);
-    }
-    await this.save(true);
+    this.persistLocalCache();
+    this.notifySubscribers();
     return { success: true };
   }
 
@@ -1456,111 +1113,11 @@ class ClientDatabaseStore {
     this.machines = (this.machines || []).filter(
       (m) => m.id !== 'MCH-CMP' && m.code !== 'MCH-CMP' && !((m.name || '').toLowerCase().includes('compress'))
     );
-    const specialSpecs = [
-      {
-        id: 'MCH-CUT',
-        code: 'MCH-CUT',
-        name: 'Cutting Machine',
-        type: 'Strap Precision Rotary Slitter & Cutter',
-        category: 'Strap',
-        operatorName: 'Pradeep Silva',
-        shift: 'Day Shift',
-        status: 'Active',
-        dailyTargetQty: 2600,
-        unit: 'Fabric Tape',
-        assignedStyles: ['Strap Webbing Band - 39H6'],
-        assignedColours: ['Marzipan 39H6', 'Black 093 54A2'],
-        assignedSizes: ['10', '12', '14', '16', '18'],
-        assignedPos: ['4502991532'],
-        qrPayload: 'MCH-CUT',
-        notes: 'Dedicated strap cutting section (Strap Category)',
-        todayLogs: [],
-      },
-      {
-        id: 'MCH-PUS',
-        code: 'MCH-PUS',
-        name: 'Pusing Machine',
-        type: 'Continuous Belt Pusing / Fusing Unit',
-        category: 'Strap',
-        operatorName: 'Sanjeewa Silva',
-        shift: 'Day Shift',
-        status: 'Active',
-        dailyTargetQty: 2600,
-        unit: 'Fabric Tape',
-        assignedStyles: ['Strap Webbing Band - 39H6'],
-        assignedColours: ['Marzipan 39H6'],
-        assignedSizes: ['10', '12', '14', '16', '18'],
-        assignedPos: ['4502991532'],
-        qrPayload: 'MCH-PUS',
-        notes: 'Pusing adhesive fusing station (Strap Category)',
-        todayLogs: [],
-      },
-      {
-        id: 'MCH-IRN',
-        code: 'MCH-IRN',
-        name: 'Iron Machine',
-        type: 'Steam Ironing & Thermal Curing Bed',
-        category: 'Strap',
-        operatorName: 'Kamal Gunaratne',
-        shift: 'Day Shift',
-        status: 'Active',
-        dailyTargetQty: 2600,
-        unit: 'Fabric Tape',
-        assignedStyles: ['Strap Webbing Band - 39H6'],
-        assignedColours: ['Marzipan 39H6'],
-        assignedSizes: ['10', '12', '14', '16', '18'],
-        assignedPos: ['4502991532'],
-        qrPayload: 'MCH-IRN',
-        notes: 'Thermal curing bed (Strap Category)',
-        todayLogs: [],
-      },
-      {
-        id: 'MCH-DRY',
-        code: 'MCH-DRY',
-        name: 'Dry Cut Machine',
-        type: 'Automatic Dry Rotary Guillotine Cutter',
-        category: 'Strap',
-        operatorName: 'Anura Bandara',
-        shift: 'Day Shift',
-        status: 'Active',
-        dailyTargetQty: 2600,
-        unit: 'pcs',
-        assignedStyles: ['Strap Webbing Band - 39H6'],
-        assignedColours: ['Marzipan 39H6', 'Black 093 54A2'],
-        assignedSizes: ['10', '12', '14', '16', '18'],
-        assignedPos: ['4502991532'],
-        qrPayload: 'MCH-DRY',
-        notes: 'Multiplier Logic: Size 10->x50, 12->x50, 14->x50, 16->x45, 18->x50',
-        todayLogs: [],
-      },
-    ];
-
-    for (const spec of specialSpecs) {
-      const existing = this.machines.find((m) => m.id === spec.id || m.code === spec.code);
-      if (!existing) {
-        this.machines.push(spec);
-      } else if (!existing.unit) {
-        existing.unit = spec.unit;
-      }
-    }
-
     // Ensure all machines have their default unit assigned if not set
     for (const m of this.machines) {
       if (!m.unit) {
         m.unit = getDefaultMachineUnit(m.name, m.code);
       }
-    }
-
-    const mch06 = this.machines.find((m) => m.id === 'MCH-06' || m.code === 'MCH-06');
-    if (mch06) {
-      mch06.assignedStyles = [
-        'Loop Elastic Band - 54A2',
-        'Loop Elastic Band - 39H6',
-        'Loop Elastic Band - 65H8',
-        'Loop Elastic Band - 33F6',
-        'Loop Elastic Band - 57H1',
-      ];
-      mch06.assignedPos = ['4502991550', '4502991532', '4502991599', '4502991520', '4502991562'];
     }
   }
 
@@ -1760,8 +1317,16 @@ class ClientDatabaseStore {
       createdAt: new Date().toISOString(),
     };
     this.orders.unshift(newOrder);
-    this.save(true);
-    firestoreSync.saveDocument('orders', newOrder.id, newOrder);
+    this.persistLocalCache();
+    this.notifySubscribers();
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      googleSheets
+        .appendRow(SHEET_TABS.ORDERS, toSheetOrder(newOrder))
+        .finally(() => {
+          this._activeWrites = Math.max(0, this._activeWrites - 1);
+        });
+    }
     return newOrder;
   }
 
@@ -1804,8 +1369,17 @@ class ClientDatabaseStore {
     order.barcode = `BTX-${order.poNumber}-${order.size}`;
     order.updatedAt = new Date().toISOString();
 
-    await this.save(true);
-    firestoreSync.saveDocument('orders', order.id, order);
+    this.ensureOrderCalculations();
+    this.persistLocalCache();
+    this.notifySubscribers();
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      try {
+        await googleSheets.updateRow(SHEET_TABS.ORDERS, order.id, toSheetOrder(order));
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
+    }
     return order;
   }
 
@@ -1858,7 +1432,6 @@ class ClientDatabaseStore {
         existing.updatedAt = new Date().toISOString();
         updatedCount++;
         processedOrders.push(existing);
-        firestoreSync.saveDocument('orders', existing.id, existing);
       } else {
         const nextIdx = this.orders.length + 1;
         const ordQty = Number(raw.orderQty) || 0;
@@ -1899,12 +1472,20 @@ class ClientDatabaseStore {
         this.orders.unshift(newOrder);
         createdCount++;
         processedOrders.push(newOrder);
-        firestoreSync.saveDocument('orders', newOrder.id, newOrder);
       }
     });
 
     this.ensureOrderCalculations();
-    await this.save(true);
+    this.persistLocalCache();
+    this.notifySubscribers();
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      try {
+        await googleSheets.bulkSyncTab(SHEET_TABS.ORDERS, (this.orders || []).map(toSheetOrder));
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
+    }
     return {
       success: true,
       totalProcessed: processedOrders.length,
@@ -1942,8 +1523,16 @@ class ClientDatabaseStore {
       this.isIntentionalReset = false;
     }
 
-    await this.save(true);
-    firestoreSync.saveDocument('orders', order.id, order);
+    this.persistLocalCache();
+    this.notifySubscribers();
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      try {
+        await googleSheets.updateRow(SHEET_TABS.ORDERS, order.id, toSheetOrder(order));
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
+    }
     return order;
   }
 
@@ -2030,6 +1619,7 @@ class ClientDatabaseStore {
   saveMachine(machineData) {
     const { id, code, name, category, dailyTargetQty, unit, assignedStyles, assignedColours, assignedSizes, assignedPos, operatorName, shift } = machineData;
     let machine = this.machines.find((m) => m.id === id || m.code === code);
+    const isNew = !machine;
     if (machine) {
       if (name) machine.name = name;
       if (category) machine.category = category;
@@ -2064,8 +1654,17 @@ class ClientDatabaseStore {
       };
       this.machines.push(machine);
     }
-    this.save(true);
-    firestoreSync.saveDocument('machines', machine.id, machine);
+    this.persistLocalCache();
+    this.notifySubscribers();
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      const op = isNew
+        ? googleSheets.appendRow(SHEET_TABS.MACHINES, toSheetMachine(machine))
+        : googleSheets.updateRow(SHEET_TABS.MACHINES, machine.code || machine.id, toSheetMachine(machine));
+      op.finally(() => {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      });
+    }
     return machine;
   }
 
@@ -2076,8 +1675,18 @@ class ClientDatabaseStore {
       (m) => (m.id && m.id.toLowerCase() === clean) || (m.code && m.code.toLowerCase() === clean)
     );
     if (idx === -1) return false;
+    const removed = this.machines[idx];
     this.machines.splice(idx, 1);
-    await this.save(true);
+    this.persistLocalCache();
+    this.notifySubscribers();
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      try {
+        await googleSheets.deleteRow(SHEET_TABS.MACHINES, removed.code || removed.id || id);
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
+    }
     return true;
   }
 
@@ -2245,82 +1854,35 @@ class ClientDatabaseStore {
     // 1. Instant Synchronous Local Storage Persistence (0ms delay)
     const nowIso = new Date().toISOString();
     this.lastSaved = nowIso;
-    if (typeof window !== 'undefined') {
-      try {
-        const payloadStr = JSON.stringify({
-          activeWorkspace: this.activeWorkspace,
-          activeWorkspaceId: this.activeWorkspace?.id,
-          workspaces: this.getCleanWorkspacesList(),
-          categories: this.categories,
-          orders: this.orders,
-          machines: this.machines,
-          workers: this.workers,
-          productionLogs: this.productionLogs,
-          deliveryReceivedLogs: this.deliveryReceivedLogs || [],
-          outsourceConsignments: this.outsourceConsignments || [],
-          productionPlans: this.productionPlans || [],
-          inventoryItems: this.inventoryItems || [],
-          materialRequests: this.materialRequests || [],
-          inventoryLogs: this.inventoryLogs || [],
-          lastSaved: nowIso,
-          lastUpdated: nowIso,
-          lastDeviceId: this.deviceId,
-        });
-        localStorage.setItem(STORAGE_KEY, payloadStr);
-        localStorage.setItem(VAULT_KEY, payloadStr);
-        if (this.activeWorkspace) {
-          localStorage.setItem(ACTIVE_WORKSPACE_KEY, JSON.stringify(this.activeWorkspace));
-          if (this.activeWorkspace.id) {
-            localStorage.setItem(ACTIVE_WORKSPACE_ID_KEY, this.activeWorkspace.id);
-          }
-        }
-      } catch {}
-    }
+    this.persistLocalCache();
 
     // 2. Notify Local UI Subscribers Immediately (0ms delay)
     this.notifySubscribers();
 
-    // 3. Instant Non-blocking Broadcast to Firebase Realtime Database
+    // 3. Direct Atomic Write to Google Sheet (append Hourly_Logs + update Orders row)
     if (typeof fetch !== 'undefined') {
-      const fullSyncPayload = {
-        activeWorkspace: this.activeWorkspace,
-        activeWorkspaceId: this.activeWorkspace?.id,
-        workspaces: this.getCleanWorkspacesList(),
-        categories: this.categories,
-        orders: this.orders,
-        machines: this.machines,
-        workers: this.workers,
-        productionLogs: this.productionLogs,
-        deliveryReceivedLogs: this.deliveryReceivedLogs || [],
-        outsourceConsignments: this.outsourceConsignments || [],
-        productionPlans: this.productionPlans || [],
-        inventoryItems: this.inventoryItems || [],
-        materialRequests: this.materialRequests || [],
-        inventoryLogs: this.inventoryLogs || [],
-        lastSaved: nowIso,
-        lastUpdated: nowIso,
-        lastDeviceId: this.deviceId,
-      };
+      this._pendingAppends.set(globalLogEntry.id, globalLogEntry);
+      this._activeWrites++;
 
-      try {
-        const primaryPut = fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state.json`), {
-          method: 'PUT',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-          body: JSON.stringify(fullSyncPayload),
-        });
-        const timeout = new Promise((resolve) => setTimeout(resolve, 2500));
-        await Promise.race([primaryPut, timeout]);
-      } catch (err) {
-        console.warn('Atomic batch write note:', err);
-      }
+      const writeWork = (async () => {
+        try {
+          const ops = [
+            googleSheets.appendRow(SHEET_TABS.HOURLY_LOGS, toSheetHourlyLog(globalLogEntry)),
+          ];
+          if (matchedOrder) {
+            ops.push(this.syncOrdersToSheet([matchedOrder]));
+          }
+          await Promise.allSettled(ops);
+        } catch (err) {
+          console.warn('Google Sheet batch append note:', err?.message);
+        } finally {
+          this._activeWrites = Math.max(0, this._activeWrites - 1);
+        }
+      })();
 
-      // Non-blocking Firestore audit write
-      try {
-        firestoreSync.saveDocument('production_logs', logEntry.id, globalLogEntry);
-        if (matchedOrder) firestoreSync.saveDocument('orders', matchedOrder.id, matchedOrder);
-        firestoreSync.saveDocument('machines', machine.id, machine);
-      } catch {}
+      // Keep UI snappy (resolve within max 2.5s while background write finishes cleanly if slow)
+      const timeout = new Promise((resolve) => setTimeout(resolve, 2500));
+      await Promise.race([writeWork, timeout]);
     }
 
     return {
@@ -2364,8 +1926,8 @@ class ClientDatabaseStore {
       batchesLogged: 0,
     };
     this.workers.push(newWorker);
-    this.save(true);
-    firestoreSync.saveDocument('workers', newWorker.id, newWorker);
+    this.persistLocalCache();
+    this.notifySubscribers();
     return newWorker;
   }
 
@@ -2373,8 +1935,8 @@ class ClientDatabaseStore {
     const index = this.workers.findIndex((w) => w.id === id || w.empId === id);
     if (index === -1) return null;
     this.workers[index] = { ...this.workers[index], ...workerData };
-    this.save(true);
-    firestoreSync.saveDocument('workers', this.workers[index].id, this.workers[index]);
+    this.persistLocalCache();
+    this.notifySubscribers();
     return this.workers[index];
   }
 
@@ -2382,7 +1944,8 @@ class ClientDatabaseStore {
     const index = this.workers.findIndex((w) => w.id === id || w.empId === id);
     if (index === -1) return false;
     this.workers.splice(index, 1);
-    await this.save(true);
+    this.persistLocalCache();
+    this.notifySubscribers();
     return true;
   }
 
@@ -2519,21 +2082,26 @@ class ClientDatabaseStore {
       mach.todayOutput = mach.todayProduced;
     }
 
-    // 3. Loop Insert logic -> floorProductionQty
-    const isLoopInsert = isLoopInsertMachine(mach || updatedLog || oldLog);
-
-    if (isLoopInsert && qtyDelta !== 0) {
-      const order = this.findLoopOrder(updatedLog) || this.findLoopOrder(oldLog);
-      if (order) {
-        if (order.floorProductionQty === undefined || order.floorProductionQty === null) {
-          order.floorProductionQty = Number(order.productionQty) || 0;
-        }
-        order.floorProductionQty = Math.max(0, (Number(order.floorProductionQty) || 0) + qtyDelta);
-      }
-    }
+    // 3. Loop Insert logic -> floorProductionQty & affected Orders
+    const affectedOrders = [];
+    const order = this.findLoopOrder(updatedLog) || this.findLoopOrder(oldLog);
+    if (order) affectedOrders.push(order);
 
     this.ensureOrderCalculations();
-    await this.save(true);
+    this.persistLocalCache();
+    this.notifySubscribers();
+
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      try {
+        await Promise.allSettled([
+          googleSheets.updateRow(SHEET_TABS.HOURLY_LOGS, effectiveId, toSheetHourlyLog(updatedLog)),
+          this.syncOrdersToSheet(affectedOrders),
+        ]);
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
+    }
     return updatedLog;
   }
 
@@ -2621,11 +2189,11 @@ class ClientDatabaseStore {
       });
     }
 
-    // 3. Deduct from Loop Insert order floorProductionQty and order dailyLogs
+    // 3. Collect affected orders & update worker stats
+    const affectedOrders = [];
     matchingLogs.forEach((oldLog) => {
       const oldQty = Number(oldLog.qty) || 0;
       const logDate = (oldLog.date || oldLog.timestamp || targetDate || '').slice(0, 10);
-      const isLoopInsert = isLoopInsertMachine(oldLog);
 
       const order = this.findLoopOrder(oldLog) || (this.orders || []).find((o) =>
         (oldLog.poNumber && o.poNumber === oldLog.poNumber) &&
@@ -2633,9 +2201,7 @@ class ClientDatabaseStore {
       );
 
       if (order) {
-        if (isLoopInsert && order.floorProductionQty !== undefined) {
-          order.floorProductionQty = Math.max(0, (Number(order.floorProductionQty) || 0) - oldQty);
-        }
+        affectedOrders.push(order);
         if (Array.isArray(order.dailyLogs)) {
           const dLog = order.dailyLogs.find((dl) => dl.date === logDate);
           if (dLog) {
@@ -2659,52 +2225,32 @@ class ClientDatabaseStore {
     });
 
     this.ensureOrderCalculations();
+    this.lastSaved = new Date().toISOString();
+    this.persistLocalCache();
 
-    // 5. HARD DELETE directly in Firebase RTDB
-    this.isIntentionalReset = true;
-    try {
-      const nowIso = new Date().toISOString();
-      this.lastSaved = nowIso;
-      if (typeof fetch !== 'undefined') {
-        await Promise.allSettled([
-          firebaseRealtime.pushDeletedLogIds(Array.from(this.deletedLogIds)),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/productionLogs.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(this.productionLogs),
-          }),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/machines.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(this.machines),
-          }),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/orders.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(this.orders),
-          }),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/lastUpdated.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(nowIso),
-          }),
-          this.forceSaveToCloud(),
-        ]);
-      }
-    } catch (err) {
-      console.warn('Realtime hard delete endpoints note:', err?.message);
-    } finally {
-      this.isIntentionalReset = false;
-    }
+    // 5. HARD DELETE directly in Google Sheet (Hourly_Logs) and update affected Orders row(s)
+    const idsToDelete = new Set();
+    if (logId) idsToDelete.add(logId);
+    matchingLogs.forEach((l) => {
+      if (l.id) idsToDelete.add(l.id);
+      this._pendingAppends.delete(l.id);
+    });
 
-    if (this.meshChannel) {
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
       try {
-        this.meshChannel.postMessage({ type: 'MESH_UPDATE', timestamp: Date.now() });
-      } catch {}
+        const deletePromises = Array.from(idsToDelete).map((delId) =>
+          googleSheets.deleteRow(SHEET_TABS.HOURLY_LOGS, delId)
+        );
+        await Promise.allSettled([
+          ...deletePromises,
+          this.syncOrdersToSheet(affectedOrders),
+        ]);
+      } catch (err) {
+        console.warn('Google Sheet hard delete hourly log note:', err?.message);
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
     }
 
     this.notifySubscribers();
@@ -3449,8 +2995,35 @@ class ClientDatabaseStore {
     }
 
     this.ensureOrderCalculations();
-    await this.forceSaveToCloud();
+    this.lastSaved = new Date().toISOString();
+    this.persistLocalCache();
     this.notifySubscribers();
+
+    if (typeof fetch !== 'undefined') {
+      const affectedOrders = [];
+      createdLogs.forEach((entry) => {
+        this._pendingDeliveryAppends.set(entry.id, entry);
+        const matched = this.orders.find(
+          (o) =>
+            (entry.poNumber && o.poNumber === entry.poNumber && (!entry.size || String(o.size) === String(entry.size))) ||
+            (entry.colour && (o.colour || '').toLowerCase() === (entry.colour || '').toLowerCase() && String(o.size) === String(entry.size))
+        );
+        if (matched) affectedOrders.push(matched);
+      });
+
+      this._activeWrites++;
+      try {
+        const appendPromises = createdLogs.map((entry) =>
+          googleSheets.appendRow(SHEET_TABS.DELIVERIES, toSheetDelivery(entry, this.orders))
+        );
+        await Promise.allSettled([
+          ...appendPromises,
+          this.syncOrdersToSheet(affectedOrders),
+        ]);
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
+    }
 
     return {
       success: true,
@@ -3540,7 +3113,18 @@ class ClientDatabaseStore {
     if (!this.deliveryReceivedLogs) this.deliveryReceivedLogs = [];
     this.deliveryReceivedLogs.unshift(rcvLog);
 
-    this.save(true);
+    this.ensureOrderCalculations();
+    this.persistLocalCache();
+    this.notifySubscribers();
+    if (typeof fetch !== 'undefined') {
+      this._pendingDeliveryAppends.set(rcvLog.id, rcvLog);
+      this._activeWrites++;
+      googleSheets
+        .appendRow(SHEET_TABS.DELIVERIES, toSheetDelivery(rcvLog, this.orders))
+        .finally(() => {
+          this._activeWrites = Math.max(0, this._activeWrites - 1);
+        });
+    }
 
     return {
       success: true,
@@ -3660,8 +3244,15 @@ class ClientDatabaseStore {
       if (cIdx !== -1) this.outsourceConsignments.splice(cIdx, 1);
     }
 
-    // 4. Clean order dailyLogs referencing this delivery
+    // 4. Clean order dailyLogs referencing this delivery & identify affected orders
+    const affectedOrders = [];
     this.orders.forEach((o) => {
+      const matchPo = log.poNumber && (o.poNumber === log.poNumber || o.id === log.poNumber);
+      const matchColour = !log.colour || (o.colour || '').toLowerCase() === (log.colour || '').toLowerCase();
+      const matchSize = !log.size || String(o.size).trim() === String(log.size).trim();
+      if ((matchPo && matchSize) || (matchColour && matchSize)) {
+        affectedOrders.push(o);
+      }
       if (Array.isArray(o.dailyLogs)) {
         o.dailyLogs = o.dailyLogs.filter(
           (dl) => !(dl.deliveryQty === qty && ((dl.notes || '').includes(id) || (dl.notes || '').includes('Permanent Dispatch')))
@@ -3671,40 +3262,23 @@ class ClientDatabaseStore {
 
     // 5. Authoritatively recalculate all order deliveryQty, floorProductionQty, balanceQty, and status
     this.ensureOrderCalculations();
+    this.lastSaved = new Date().toISOString();
+    this._pendingDeliveryAppends.delete(id);
+    this.persistLocalCache();
 
-    // 6. Direct Atomic HARD DELETE write to Firebase RTDB
-    this.isIntentionalReset = true;
-    try {
-      const nowIso = new Date().toISOString();
-      this.lastSaved = nowIso;
-      if (typeof fetch !== 'undefined') {
+    // 6. Direct Atomic HARD DELETE write to Google Sheet (Deliveries) & update affected Orders row
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      try {
         await Promise.allSettled([
-          firebaseRealtime.pushDeletedDeliveryLogIds(Array.from(this.deletedDeliveryLogIds)),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/deliveryReceivedLogs.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(this.deliveryReceivedLogs),
-          }),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/orders.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(this.orders),
-          }),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/lastUpdated.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(nowIso),
-          }),
-          this.forceSaveToCloud(),
+          googleSheets.deleteRow(SHEET_TABS.DELIVERIES, id),
+          this.syncOrdersToSheet(affectedOrders),
         ]);
+      } catch (err) {
+        console.warn('Google Sheet hard delete delivery logs note:', err?.message);
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
       }
-    } catch (err) {
-      console.warn('Realtime hard delete delivery logs note:', err?.message);
-    } finally {
-      this.isIntentionalReset = false;
     }
 
     // 7. Instant cross-tab broadcast and UI notification
@@ -3767,37 +3341,21 @@ class ClientDatabaseStore {
       log.orderStatusAfter = order.status;
     }
 
-    this.isIntentionalReset = true;
-    try {
-      const nowIso = new Date().toISOString();
-      this.lastSaved = nowIso;
-      if (typeof fetch !== 'undefined') {
+    this.lastSaved = new Date().toISOString();
+    this.persistLocalCache();
+
+    if (typeof fetch !== 'undefined') {
+      this._activeWrites++;
+      try {
         await Promise.allSettled([
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/deliveryReceivedLogs.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(this.deliveryReceivedLogs),
-          }),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/orders.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(this.orders),
-          }),
-          fetch(getNoCacheUrl(`${REALTIME_DB_URL}/state/lastUpdated.json`), {
-            method: 'PUT',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', ...NO_CACHE_HEADERS },
-            body: JSON.stringify(nowIso),
-          }),
-          this.forceSaveToCloud(),
+          googleSheets.updateRow(SHEET_TABS.DELIVERIES, id, toSheetDelivery(log, this.orders)),
+          this.syncOrdersToSheet(order ? [order] : []),
         ]);
+      } catch (err) {
+        console.warn('Google Sheet update delivery logs note:', err?.message);
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
       }
-    } catch (err) {
-      console.warn('Realtime update delivery logs note:', err?.message);
-    } finally {
-      this.isIntentionalReset = false;
     }
 
     if (this.meshChannel) {
@@ -4002,10 +3560,16 @@ class ClientDatabaseStore {
       });
     }
 
+    this.persistLocalCache();
+    this.notifySubscribers();
     if (typeof fetch !== 'undefined') {
-      await firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs);
+      this._activeWrites++;
+      try {
+        await googleSheets.appendRow(SHEET_TABS.INVENTORY, toSheetInventory(newItem));
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
     }
-    await this.save(true);
     return { success: true, item: newItem };
   }
 
@@ -4041,10 +3605,16 @@ class ClientDatabaseStore {
       notes: `Updated item details for ${item.name}`,
     });
 
+    this.persistLocalCache();
+    this.notifySubscribers();
     if (typeof fetch !== 'undefined') {
-      await firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs);
+      this._activeWrites++;
+      try {
+        await googleSheets.updateRow(SHEET_TABS.INVENTORY, item.id, toSheetInventory(item));
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
     }
-    await this.save(true);
     return { success: true, item };
   }
 
@@ -4072,13 +3642,16 @@ class ClientDatabaseStore {
       notes: `Deleted raw material ${removed.name} (${removed.code}) from store inventory`,
     });
 
+    this.persistLocalCache();
+    this.notifySubscribers();
     if (typeof fetch !== 'undefined') {
-      await Promise.allSettled([
-        firebaseRealtime.deleteInventoryItem(removed.id),
-        firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs),
-      ]);
+      this._activeWrites++;
+      try {
+        await googleSheets.deleteRow(SHEET_TABS.INVENTORY, removed.id);
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
     }
-    await this.save(true);
     return { success: true, item: removed };
   }
 
@@ -4116,10 +3689,16 @@ class ClientDatabaseStore {
     };
     this.inventoryLogs.unshift(log);
 
+    this.persistLocalCache();
+    this.notifySubscribers();
     if (typeof fetch !== 'undefined') {
-      await firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs);
+      this._activeWrites++;
+      try {
+        await googleSheets.updateRow(SHEET_TABS.INVENTORY, item.id, toSheetInventory(item));
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
     }
-    await this.save(true);
     return { success: true, item, log };
   }
 
@@ -4200,10 +3779,8 @@ class ClientDatabaseStore {
 
     // STRICT: Do NOT deduct inventory stock here!
     this.materialRequests.unshift(newRequest);
-    if (typeof fetch !== 'undefined') {
-      await firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs);
-    }
-    await this.save(true);
+    this.persistLocalCache();
+    this.notifySubscribers();
 
     return {
       success: true,
@@ -4267,11 +3844,16 @@ class ClientDatabaseStore {
       notes: notes || `Approved 2-hour cycle request #${request.id} for ${request.requesterName} (${request.productionCycle || ''})`,
     };
     this.inventoryLogs.unshift(log);
-
+    this.persistLocalCache();
+    this.notifySubscribers();
     if (typeof fetch !== 'undefined') {
-      await firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs);
+      this._activeWrites++;
+      try {
+        await googleSheets.updateRow(SHEET_TABS.INVENTORY, item.id, toSheetInventory(item));
+      } finally {
+        this._activeWrites = Math.max(0, this._activeWrites - 1);
+      }
     }
-    await this.save(true);
 
     return {
       success: true,
@@ -4316,11 +3898,8 @@ class ClientDatabaseStore {
       notes: `Rejected request #${request.id} (${request.requestedQty} ${request.unit}) - Reason: ${reason}`,
     };
     this.inventoryLogs.unshift(log);
-
-    if (typeof fetch !== 'undefined') {
-      await firebaseRealtime.pushInventory(this.inventoryItems, this.materialRequests, this.inventoryLogs);
-    }
-    await this.save(true);
+    this.persistLocalCache();
+    this.notifySubscribers();
 
     return {
       success: true,

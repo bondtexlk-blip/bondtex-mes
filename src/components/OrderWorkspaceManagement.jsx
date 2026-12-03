@@ -636,7 +636,7 @@ export default function OrderWorkspaceManagement({
 
           {/* Footer Sync Note */}
           <div className="pt-3 border-t border-slate-800/80 text-[11px] text-slate-500 flex items-center justify-between">
-            <span>Synchronized with Firebase Realtime Database</span>
+            <span>Synchronized with Google Sheets (Single Source of Truth)</span>
             <span className="font-mono">{workspaces.length} Total Saved Workspaces</span>
           </div>
         </div>
